@@ -3,7 +3,8 @@
 # DMs vibeos-ceo over the cotal mesh (paw dm). Scheduled by the launchd agent
 # sh.vibeos.mcp.canary. Env knobs: CANARY_DRILL=1 labels the alert as a test;
 # CANARY_RELAY overrides the relay (point at a dead url to prove the alert);
-# CANARY_RETRY_DELAY overrides the transient-failure retry wait (default 30s).
+# CANARY_RETRY_DELAY overrides the transient-failure retry wait (default 30s);
+# CANARY_DNS_RETRY_DELAY overrides the longer ENOTFOUND/local-DNS retry wait (default 40s).
 # The scheduled run first fast-forwards main to origin/main when safe (self-update
 # below); a drill (CANARY_DRILL=1) or a CANARY_RELAY override skips that and never
 # touches git.
@@ -111,7 +112,9 @@ fi
 # Hard-bound the probe (a lone probe is ~25s; its own deadlines sum to <90s). 'timeout
 # -k 10 80' SIGTERMs at 80s and SIGKILLs at 90s, surfacing as a non-zero exit the
 # retry/alert path handles. Budget: fetch 30 + probe 90 + retry 30 + probe 90 = 240s
-# worst case, well under the operator paw-cron's 600s cap (beads-tavc.17.1).
+# worst case for a normal failure; the ENOTFOUND path (below) is longer — fetch 30 +
+# 3 probes 90 + 2 DNS retries 40 = 380s — but still under the watchdog's 540s and the
+# operator paw-cron's 600s cap (beads-tavc.17.1). DNS probes fail fast in practice.
 OUT=$(/opt/homebrew/bin/timeout -k 10 80 /opt/homebrew/bin/node canary/relay-canary.mjs 2>&1); CODE=$?
 
 # Both pages so far were transient one-offs that cleared on a manual rerun minutes
@@ -123,10 +126,38 @@ OUT=$(/opt/homebrew/bin/timeout -k 10 80 /opt/homebrew/bin/node canary/relay-can
 # break is sustained — it fails the retry too and still pages, ~30s later. The
 # elevated-error-rate check reads a 3h window and is already a sustained signal, so
 # it is NOT retried: a run that trips it pages on the first failure.
+#
+# One exception (ceo 2026-12-31, after this cried wolf on 12-20 and 12-31): a
+# getaddrinfo/ENOTFOUND failure is this laptop's local resolver briefly failing, not
+# the relay — dig resolved and the relay Lambda was clean both times, minutes apart.
+# A single 30s retry isn't enough to ride out the hiccup, so for ENOTFOUND only we
+# retry longer (3 tries over ~2 min). If it STILL can't resolve, DNSFAIL=1 and the
+# alert below says "local DNS, relay not reached" instead of "door may be down" — a
+# pager that cries wolf is how a real outage gets ignored. Every other failure keeps
+# the single 30s retry and the current wording.
+run_probe() { /opt/homebrew/bin/timeout -k 10 80 /opt/homebrew/bin/node canary/relay-canary.mjs 2>&1; }
+DNSFAIL=0
 if [ "$CODE" -ne 0 ] && printf '%s' "$OUT" | grep -q 'pair probe:' && ! printf '%s' "$OUT" | grep -q 'error rate elevated'; then
-  sleep "${CANARY_RETRY_DELAY:-30}"
-  RETRY=$(/opt/homebrew/bin/timeout -k 10 80 /opt/homebrew/bin/node canary/relay-canary.mjs 2>&1); CODE=$?
-  OUT=$(printf '%s\n--- transient pair-probe failure; retried after %ss ---\n%s' "$OUT" "${CANARY_RETRY_DELAY:-30}" "$RETRY")
+  if printf '%s' "$OUT" | grep -q 'ENOTFOUND'; then
+    # local DNS: up to 2 more tries ~40s apart (~2 min total incl. the first). Stop early
+    # on a pass, or if the error changes to something that isn't DNS (then it's a real
+    # failure and should page promptly — fall through with the latest CODE). LAST holds the
+    # MOST RECENT probe output; DNSFAIL keys off LAST, not the accumulated OUT (which still
+    # carries the first ENOTFOUND line even after the error has changed to a real outage).
+    LAST="$OUT"
+    for _ in 1 2; do
+      sleep "${CANARY_DNS_RETRY_DELAY:-40}"
+      RETRY=$(run_probe); CODE=$?; LAST="$RETRY"
+      OUT=$(printf '%s\n--- ENOTFOUND; local-DNS retry after %ss ---\n%s' "$OUT" "${CANARY_DNS_RETRY_DELAY:-40}" "$RETRY")
+      [ "$CODE" -eq 0 ] && break
+      printf '%s' "$RETRY" | grep -q 'ENOTFOUND' || break
+    done
+    [ "$CODE" -ne 0 ] && printf '%s' "$LAST" | grep -q 'ENOTFOUND' && DNSFAIL=1
+  else
+    sleep "${CANARY_RETRY_DELAY:-30}"
+    RETRY=$(run_probe); CODE=$?
+    OUT=$(printf '%s\n--- transient pair-probe failure; retried after %ss ---\n%s' "$OUT" "${CANARY_RETRY_DELAY:-30}" "$RETRY")
+  fi
 fi
 
 TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -135,8 +166,14 @@ printf '[%s] exit=%s via=%s dur=%ss\n%s\n' "$TS" "$CODE" "$INVOKER" "$(( $(date 
 if [ "$CODE" -ne 0 ]; then
   REASON=$(printf '%s' "$OUT" | grep -o 'CANARY FAIL:.*' | head -1)
   [ -z "$REASON" ] && REASON="canary exited $CODE: $(printf '%s' "$OUT" | tail -1)"
-  PREFIX="🚨 vibeos MCP relay canary FAILED"
+  if [ "$DNSFAIL" -eq 1 ]; then
+    PREFIX="🚨 vibeos MCP relay canary — local DNS on aleks-macbook, relay not reached"
+    TAIL="couldn't resolve the relay host after 3 tries over ~2 min — this is local DNS on the laptop, NOT a confirmed relay outage. Check the Mac's network/resolver; once dig resolves the host, re-run canary/run-canary.sh. (beads-tavc.17)"
+  else
+    PREFIX="🚨 vibeos MCP relay canary FAILED"
+    TAIL="the bring-your-own-agent door may be down. Check CloudWatch Lambda vibeos-mcp-relay and run canary/run-canary.sh locally. (beads-tavc.17)"
+  fi
   [ "${CANARY_DRILL:-}" = "1" ] && PREFIX="🧪 [CANARY DRILL — ignore] vibeos MCP relay canary"
-  paw dm vibeos-ceo "$PREFIX ($TS): $REASON — the bring-your-own-agent door may be down. Check CloudWatch Lambda vibeos-mcp-relay and run canary/run-canary.sh locally. (beads-tavc.17)" >> "$LOG" 2>&1
+  paw dm vibeos-ceo "$PREFIX ($TS): $REASON — $TAIL" >> "$LOG" 2>&1
 fi
 exit "$CODE"
